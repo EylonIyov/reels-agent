@@ -17,6 +17,13 @@ class AnalyzerError(Exception):
         self.detail = detail
 
 
+class InvalidRequestError(AnalyzerError):
+    """The request didn't carry a usable URL at all."""
+
+    status_code = 422
+    code = "invalid_request"
+
+
 class UnsupportedURLError(AnalyzerError):
     """The URL isn't a recognised TikTok / Instagram / Facebook video URL."""
 

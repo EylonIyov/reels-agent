@@ -133,6 +133,63 @@ def test_get_form_rejects_unsupported_url(client: TestClient) -> None:
     assert response.json()["code"] == "unsupported_url"
 
 
+OTHER_URL = "https://www.tiktok.com/@someone/video/999"
+
+
+class TestURLPrecedence:
+    """A stale JSON body left over in a REST client is easy to send by accident, and
+    the failure it caused was the worst kind: a confident, well-formed answer about a
+    completely different video. The ?url= on *this* request wins."""
+
+    def test_query_param_overrides_a_stale_body(
+        self, client: TestClient, stub_pipeline
+    ) -> None:
+        response = client.post(
+            "/v1/analyze", params={"url": OTHER_URL}, json={"url": URL}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["input_url"] == "https://tiktok.com/@someone/video/999"
+
+    def test_post_works_with_query_param_and_no_body(
+        self, client: TestClient, stub_pipeline
+    ) -> None:
+        response = client.post("/v1/analyze", params={"url": URL})
+
+        assert response.status_code == 200
+        assert response.json()["input_url"] == "https://tiktok.com/@user/video/123"
+
+    def test_body_still_works_on_its_own(self, client: TestClient, stub_pipeline) -> None:
+        response = client.post("/v1/analyze", json={"url": URL})
+
+        assert response.status_code == 200
+        assert response.json()["input_url"] == "https://tiktok.com/@user/video/123"
+
+    def test_no_url_anywhere_returns_a_clear_error(self, client: TestClient) -> None:
+        response = client.post("/v1/analyze")
+
+        assert response.status_code == 422
+        body = response.json()
+        assert body["code"] == "invalid_request"
+        assert "?url=" in body["message"]
+
+    def test_query_force_refresh_overrides_body(self, client: TestClient, stub_pipeline) -> None:
+        client.post("/v1/analyze", json={"url": URL})
+        body = client.post(
+            "/v1/analyze", params={"force_refresh": "true"}, json={"url": URL}
+        ).json()
+
+        assert body["meta"]["cached"] is False
+        assert stub_pipeline["agent_runs"] == 2
+
+    def test_body_force_refresh_still_honoured(self, client: TestClient, stub_pipeline) -> None:
+        client.post("/v1/analyze", json={"url": URL})
+        body = client.post("/v1/analyze", json={"url": URL, "force_refresh": True}).json()
+
+        assert body["meta"]["cached"] is False
+        assert stub_pipeline["agent_runs"] == 2
+
+
 def test_cache_key_ignores_share_tracking_params(client: TestClient, stub_pipeline) -> None:
     client.post("/v1/analyze", json={"url": URL})
     body = client.post("/v1/analyze", json={"url": URL + "?utm_source=x&_r=1"}).json()
