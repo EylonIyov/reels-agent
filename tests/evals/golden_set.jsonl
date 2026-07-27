@@ -1,0 +1,5 @@
+{"url": "https://www.tiktok.com/@natgeo/video/7666917050908019982", "expected_name": "Taj Mahal", "expected_city": "Agra", "expected_tier": 1, "note": "caption names the landmark outright - the cheap path"}
+{"url": "", "expected_name": "", "expected_city": "", "expected_tier": 2, "note": "TODO: generic caption, name spoken in voiceover"}
+{"url": "", "expected_name": "", "expected_city": "", "expected_tier": 3, "note": "TODO: generic caption, music-only audio, name on a storefront sign"}
+{"url": "", "expected_name": "", "expected_city": "", "expected_tier": 3, "note": "TODO: non-English signage"}
+{"url": "", "expected_name": null, "expected_city": null, "expected_tier": 3, "note": "TODO: unnamed scenery - must return not_identified, not a guess"}

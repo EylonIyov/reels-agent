@@ -1,0 +1,31 @@
+# Environment
+.env
+.env.local
+*.cookies.txt
+cookies.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Media scratch — downloaded videos must never be committed
+tmp/
+downloads/
+*.mp4
+*.webm
+*.m4a
+*.wav
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,170 @@
+"""API-level behaviour, with the agent stubbed out."""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.models import (
+    AgentFindings,
+    Attraction,
+    AttractionKind,
+    Booking,
+    BookingKind,
+    Evidence,
+    EvidenceSource,
+    PostMetadata,
+    Status,
+)
+from app.services.cache import get_cache
+
+URL = "https://www.tiktok.com/@user/video/123"
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+async def clear_cache():
+    await get_cache().clear()
+    yield
+    await get_cache().clear()
+
+
+@pytest.fixture
+def stub_pipeline(monkeypatch: pytest.MonkeyPatch):
+    """Replace network + model calls with deterministic stand-ins."""
+    calls = {"agent_runs": 0}
+
+    async def fake_metadata(url: str) -> PostMetadata:
+        return PostMetadata(url=url, platform="tiktok", caption="coffee at Bar Luce #milan")
+
+    async def fake_run_agent(metadata, run_context):
+        calls["agent_runs"] += 1
+        run_context.record("resolve_place")
+        return AgentFindings(
+            status=Status.OK,
+            attraction=Attraction(
+                name="Bar Luce",
+                kind=AttractionKind.CAFE,
+                city="Milan",
+                country="IT",
+                confidence=0.93,
+            ),
+            booking=Booking(
+                url="https://www.opentable.it/r/bar-luce",
+                provider="opentable",
+                kind=BookingKind.RESERVATION,
+                verified=True,
+            ),
+            evidence=[Evidence(source=EvidenceSource.CAPTION, excerpt="coffee at Bar Luce")],
+        )
+
+    monkeypatch.setattr("app.services.analyze.ytdlp.fetch_metadata", fake_metadata)
+    monkeypatch.setattr("app.services.analyze.run_agent", fake_run_agent)
+    return calls
+
+
+def test_health_reports_dependencies(client: TestClient) -> None:
+    body = client.get("/health").json()
+    assert body["status"] == "ok"
+    assert "yt_dlp" in body
+    assert isinstance(body["ffmpeg"], bool)
+
+
+def test_analyze_returns_attraction_and_booking(client: TestClient, stub_pipeline) -> None:
+    response = client.post("/v1/analyze", json={"url": URL})
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["attraction"]["name"] == "Bar Luce"
+    assert body["booking"]["url"] == "https://www.opentable.it/r/bar-luce"
+    assert body["booking"]["verified"] is True
+    assert body["evidence"][0]["source"] == "caption"
+
+
+def test_meta_is_measured_not_reported_by_the_model(client: TestClient, stub_pipeline) -> None:
+    """tier_reached and tools_used come from what actually ran."""
+    body = client.post("/v1/analyze", json={"url": URL}).json()
+    assert body["meta"]["tier_reached"] == 1
+    assert body["meta"]["tools_used"] == ["fetch_post_metadata", "resolve_place"]
+    assert body["meta"]["latency_ms"] >= 0
+    assert body["meta"]["cached"] is False
+
+
+def test_second_request_is_served_from_cache(client: TestClient, stub_pipeline) -> None:
+    client.post("/v1/analyze", json={"url": URL})
+    body = client.post("/v1/analyze", json={"url": URL}).json()
+
+    assert body["meta"]["cached"] is True
+    assert stub_pipeline["agent_runs"] == 1, "cached request must not re-run the agent"
+
+
+def test_cache_key_ignores_share_tracking_params(client: TestClient, stub_pipeline) -> None:
+    client.post("/v1/analyze", json={"url": URL})
+    body = client.post("/v1/analyze", json={"url": URL + "?utm_source=x&_r=1"}).json()
+
+    assert body["meta"]["cached"] is True
+    assert stub_pipeline["agent_runs"] == 1
+
+
+def test_force_refresh_bypasses_cache(client: TestClient, stub_pipeline) -> None:
+    client.post("/v1/analyze", json={"url": URL})
+    body = client.post("/v1/analyze", json={"url": URL, "force_refresh": True}).json()
+
+    assert body["meta"]["cached"] is False
+    assert stub_pipeline["agent_runs"] == 2
+
+
+def test_unsupported_url_returns_400(client: TestClient) -> None:
+    response = client.post("/v1/analyze", json={"url": "https://youtube.com/watch?v=1"})
+    assert response.status_code == 400
+    assert response.json()["code"] == "unsupported_url"
+
+
+def test_private_post_returns_422(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.errors import PostUnavailableError
+
+    async def boom(url: str):
+        raise PostUnavailableError("This account is private.")
+
+    monkeypatch.setattr("app.services.analyze.ytdlp.fetch_metadata", boom)
+    response = client.post("/v1/analyze", json={"url": URL})
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "post_unavailable"
+
+
+def test_unidentifiable_video_is_200_not_an_error(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A readable video we can't identify is a legitimate outcome, not a failure —
+    clients shouldn't have to catch an exception to handle it."""
+
+    async def fake_metadata(url: str) -> PostMetadata:
+        return PostMetadata(url=url, platform="tiktok", caption="what a view")
+
+    async def fake_run_agent(metadata, run_context):
+        run_context.record("read_video_frames")
+        return AgentFindings(
+            status=Status.NOT_IDENTIFIED, reason="No business name appears anywhere."
+        )
+
+    monkeypatch.setattr("app.services.analyze.ytdlp.fetch_metadata", fake_metadata)
+    monkeypatch.setattr("app.services.analyze.run_agent", fake_run_agent)
+
+    response = client.post("/v1/analyze", json={"url": URL})
+    assert response.status_code == 200
+
+    body = response.json()
+    assert body["status"] == "not_identified"
+    assert body["attraction"] is None
+    assert body["reason"]
+    assert body["meta"]["tier_reached"] == 3
+
+
+def test_request_id_header_is_echoed(client: TestClient) -> None:
+    response = client.get("/health", headers={"X-Request-ID": "abc123"})
+    assert response.headers["X-Request-ID"] == "abc123"
