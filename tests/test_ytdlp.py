@@ -2,13 +2,19 @@
 
 import pytest
 
-from app.errors import FetchFailedError, PostUnavailableError, UnsupportedURLError
+from app.errors import (
+    FetchFailedError,
+    MediaTooLargeError,
+    PostUnavailableError,
+    UnsupportedURLError,
+)
 from app.services.ytdlp import (
     _extract_info_sync,
     _info_to_metadata,
     _is_transient,
     _map_download_error,
     _parse_hashtags,
+    _with_retries,
     detect_platform,
     normalize_url,
 )
@@ -135,6 +141,23 @@ class TestTransientRetry:
         with pytest.raises(FetchFailedError):
             _extract_info_sync("https://www.tiktok.com/@u/video/1")
         assert calls["n"] == 3
+
+    def test_already_typed_errors_are_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An oversize video won't shrink on retry — fail fast instead of sleeping 4s."""
+        calls = {"n": 0}
+
+        def attempt():
+            calls["n"] += 1
+            raise MediaTooLargeError("Video is 400s, over the 180s limit.")
+
+        monkeypatch.setattr("app.services.ytdlp.time.sleep", lambda s: None)
+        with pytest.raises(MediaTooLargeError):
+            _with_retries(attempt, "https://tiktok.com/x", "download")
+        assert calls["n"] == 1
+
+    def test_retry_helper_returns_first_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr("app.services.ytdlp.time.sleep", lambda s: None)
+        assert _with_retries(lambda: {"ok": True}, "u", "download") == {"ok": True}
 
     def test_permanent_failure_is_not_retried(self, monkeypatch: pytest.MonkeyPatch) -> None:
         calls = {"n": 0}

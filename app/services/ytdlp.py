@@ -9,8 +9,9 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import urlparse, urlunparse
 
 import anyio
@@ -18,6 +19,7 @@ import yt_dlp
 
 from app.config import get_settings
 from app.errors import (
+    AnalyzerError,
     FetchFailedError,
     MediaTooLargeError,
     PostUnavailableError,
@@ -26,6 +28,8 @@ from app.errors import (
 from app.models import DownloadedVideo, PostMetadata
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 SUPPORTED_HOSTS: dict[str, str] = {
     "tiktok.com": "tiktok",
@@ -198,40 +202,53 @@ def _info_to_metadata(url: str, info: dict[str, Any]) -> PostMetadata:
     )
 
 
-def _extract_info_sync(url: str) -> dict[str, Any]:
-    info: dict[str, Any] | None = None
-    last_exc: Exception | None = None
+def _with_retries(operation: Callable[[], T], url: str, what: str) -> T:
+    """Run a yt-dlp operation, retrying the platform's intermittent anti-bot responses.
 
+    Used by both the metadata and download paths — they each do their own extraction,
+    and throttling hits them equally.
+    """
     for attempt in range(_MAX_ATTEMPTS):
-        with yt_dlp.YoutubeDL(_base_ydl_opts()) as ydl:
-            try:
-                info = ydl.extract_info(url, download=False)
-                break
-            except Exception as exc:  # noqa: BLE001 - extractors raise a wide variety
-                last_exc = exc
-                if not _is_transient(exc) or attempt == _MAX_ATTEMPTS - 1:
-                    raise _map_download_error(url, exc) from exc
-                delay = _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)]
-                logger.info(
-                    "transient extractor failure for %s (attempt %d/%d), retrying in %.0fs",
-                    url,
-                    attempt + 1,
-                    _MAX_ATTEMPTS,
-                    delay,
-                )
-                time.sleep(delay)
+        try:
+            return operation()
+        except AnalyzerError:
+            raise  # already mapped by an inner layer; don't retry or re-wrap
+        except Exception as exc:  # noqa: BLE001 - extractors raise a wide variety
+            if not _is_transient(exc) or attempt == _MAX_ATTEMPTS - 1:
+                raise _map_download_error(url, exc) from exc
+            delay = _BACKOFF_SECONDS[min(attempt, len(_BACKOFF_SECONDS) - 1)]
+            logger.info(
+                "transient %s failure for %s (attempt %d/%d), retrying in %.0fs",
+                what,
+                url,
+                attempt + 1,
+                _MAX_ATTEMPTS,
+                delay,
+            )
+            time.sleep(delay)
 
-    if info is None:
-        if last_exc is not None:
-            raise _map_download_error(url, last_exc) from last_exc
-        raise PostUnavailableError("yt-dlp returned no information for this post.")
-    # Playlist-shaped results (some IG carousels) — take the first entry.
+    raise FetchFailedError(f"Exhausted retries while trying to {what} the post.")
+
+
+def _first_entry(info: dict[str, Any]) -> dict[str, Any]:
+    """Playlist-shaped results (some IG carousels) — take the first playable entry."""
     if info.get("_type") == "playlist" and info.get("entries"):
         entries = [e for e in info["entries"] if e]
         if not entries:
             raise PostUnavailableError("Post contains no playable video.")
-        info = entries[0]
+        return entries[0]
     return info
+
+
+def _extract_info_sync(url: str) -> dict[str, Any]:
+    def attempt() -> dict[str, Any]:
+        with yt_dlp.YoutubeDL(_base_ydl_opts()) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if info is None:
+            raise PostUnavailableError("yt-dlp returned no information for this post.")
+        return _first_entry(info)
+
+    return _with_retries(attempt, url, "metadata")
 
 
 def _download_sync(url: str, dest_dir: Path) -> DownloadedVideo:
@@ -249,28 +266,24 @@ def _download_sync(url: str, dest_dir: Path) -> DownloadedVideo:
         }
     )
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        try:
+    def attempt() -> dict[str, Any]:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-        except Exception as exc:  # noqa: BLE001
-            raise _map_download_error(url, exc) from exc
+            if info is None:
+                raise PostUnavailableError("Post contains no playable video.")
+            info = _first_entry(info)
 
-        if info and info.get("_type") == "playlist" and info.get("entries"):
-            info = next((e for e in info["entries"] if e), None)
-        if not info:
-            raise PostUnavailableError("Post contains no playable video.")
+            # Check duration *before* spending bandwidth on the download.
+            duration = info.get("duration") or 0
+            if duration and duration > settings.max_duration_seconds:
+                raise MediaTooLargeError(
+                    f"Video is {int(duration)}s, over the "
+                    f"{settings.max_duration_seconds}s limit."
+                )
 
-        # Check duration *before* spending bandwidth on the download.
-        duration = info.get("duration") or 0
-        if duration and duration > settings.max_duration_seconds:
-            raise MediaTooLargeError(
-                f"Video is {int(duration)}s, over the {settings.max_duration_seconds}s limit."
-            )
+            return ydl.process_ie_result(info, download=True)
 
-        try:
-            info = ydl.process_ie_result(info, download=True)
-        except Exception as exc:  # noqa: BLE001
-            raise _map_download_error(url, exc) from exc
+    info = _with_retries(attempt, url, "download")
 
     path = _resolve_downloaded_path(info, dest_dir)
     if path is None:
