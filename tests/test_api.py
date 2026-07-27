@@ -95,11 +95,42 @@ def test_meta_is_measured_not_reported_by_the_model(client: TestClient, stub_pip
 
 
 def test_second_request_is_served_from_cache(client: TestClient, stub_pipeline) -> None:
-    client.post("/v1/analyze", json={"url": URL})
+    first = client.post("/v1/analyze", json={"url": URL}).json()
     body = client.post("/v1/analyze", json={"url": URL}).json()
 
     assert body["meta"]["cached"] is True
     assert stub_pipeline["agent_runs"] == 1, "cached request must not re-run the agent"
+    # Latency must describe *this* request; carrying the original number over would
+    # make a cache hit look as slow as the analysis it replaced.
+    assert body["meta"]["latency_ms"] <= first["meta"]["latency_ms"]
+
+
+def test_get_form_accepts_url_as_query_param(client: TestClient, stub_pipeline) -> None:
+    """`?url=` is what people reach for first; it must analyse that URL, not ignore it."""
+    response = client.get("/v1/analyze", params={"url": URL})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["input_url"] == "https://tiktok.com/@user/video/123"
+    assert body["attraction"]["name"] == "Bar Luce"
+
+
+def test_get_form_requires_a_url(client: TestClient) -> None:
+    assert client.get("/v1/analyze").status_code == 422
+
+
+def test_get_form_shares_the_cache_with_post(client: TestClient, stub_pipeline) -> None:
+    client.post("/v1/analyze", json={"url": URL})
+    body = client.get("/v1/analyze", params={"url": URL}).json()
+
+    assert body["meta"]["cached"] is True
+    assert stub_pipeline["agent_runs"] == 1
+
+
+def test_get_form_rejects_unsupported_url(client: TestClient) -> None:
+    response = client.get("/v1/analyze", params={"url": "https://youtube.com/watch?v=1"})
+    assert response.status_code == 400
+    assert response.json()["code"] == "unsupported_url"
 
 
 def test_cache_key_ignores_share_tracking_params(client: TestClient, stub_pipeline) -> None:

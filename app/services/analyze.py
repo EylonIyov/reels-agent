@@ -36,8 +36,18 @@ async def analyze_video(url: str, *, force_refresh: bool = False) -> AnalysisRes
         cached = await cache.get(normalized)
         if cached is not None:
             logger.info("cache hit for %s", normalized)
+            # Report this request's latency, not the original run's. Carrying the old
+            # number over makes a ~1ms cache hit look like a 24s analysis and quietly
+            # ruins any latency metric built on this field.
             return cached.model_copy(
-                update={"meta": cached.meta.model_copy(update={"cached": True})}
+                update={
+                    "meta": cached.meta.model_copy(
+                        update={
+                            "cached": True,
+                            "latency_ms": int((time.perf_counter() - started) * 1000),
+                        }
+                    )
+                }
             )
 
     # Tier 1 runs deterministically before the agent — it's needed 100% of the time, so

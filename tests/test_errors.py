@@ -5,22 +5,19 @@ import pytest
 import respx
 
 from app.agent.runner import _unwrap_analyzer_error, configure_sdk_credentials
-from app.config import Settings, get_settings
 from app.errors import ConfigurationError, PostUnavailableError
 from app.services import places
+from tests.conftest import make_settings
 
 SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 
 
 @pytest.fixture
 def with_places_key(monkeypatch: pytest.MonkeyPatch):
-    get_settings.cache_clear()
     monkeypatch.setattr(
         "app.services.places.get_settings",
-        lambda: Settings(google_maps_api_key="test-key", openai_api_key="sk-test"),
+        lambda: make_settings(google_maps_api_key="test-key", openai_api_key="sk-test"),
     )
-    yield
-    get_settings.cache_clear()
 
 
 class TestPlacesCredentialErrors:
@@ -58,7 +55,7 @@ class TestPlacesCredentialErrors:
     async def test_missing_key_raises_before_any_request(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("app.services.places.get_settings", lambda: Settings())
+        monkeypatch.setattr("app.services.places.get_settings", make_settings)
         with pytest.raises(ConfigurationError):
             await places.search_text("Bar Luce")
 
@@ -96,6 +93,6 @@ class TestSDKCredentials:
         """The SDK builds its client from os.environ, so a key that only lives in
         .env must be handed over explicitly or the run dies mid-loop."""
         monkeypatch.setattr("app.agent.runner._credentials_configured", False)
-        monkeypatch.setattr("app.agent.runner.get_settings", lambda: Settings(openai_api_key=""))
+        monkeypatch.setattr("app.agent.runner.get_settings", make_settings)
         with pytest.raises(ConfigurationError):
             configure_sdk_credentials()

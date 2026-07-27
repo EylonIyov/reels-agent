@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 
 from app.api.schemas import AnalyzeRequest, ErrorResponse, HealthResponse
 from app.config import get_settings
@@ -50,3 +50,24 @@ async def analyze(request: Request, body: AnalyzeRequest) -> AnalysisResult:
     failures (bad URL, private post, upstream outage) return 4xx/5xx.
     """
     return await analyze_video(body.url, force_refresh=body.force_refresh)
+
+
+@router.get(
+    "/v1/analyze",
+    response_model=AnalysisResult,
+    tags=["analysis"],
+    summary="Same as POST, with the URL as a query parameter",
+)
+async def analyze_via_query(
+    request: Request,
+    url: str = Query(description="A TikTok, Instagram Reel, or Facebook Reel URL."),
+    force_refresh: bool = Query(default=False, description="Bypass the cache."),
+) -> AnalysisResult:
+    """Convenience form for browsers and quick curl checks.
+
+    Exists because `?url=` is what people reach for first. Without this route that
+    request either 405s or — worse, if a JSON body is also present — silently ignores
+    the query string and analyses the body instead, returning a confidently wrong
+    answer for a completely different video.
+    """
+    return await analyze_video(url, force_refresh=force_refresh)

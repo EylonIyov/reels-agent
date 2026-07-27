@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import urlparse
 
 import httpx
 from agents import RunContextWrapper, function_tool
@@ -20,15 +21,71 @@ _MAX_BYTES = 2 * 1024 * 1024
 _EXCERPT_CHARS = 3000
 
 # Signals that a page actually offers a booking, rather than merely describing one.
+#
+# Deliberately generous about phrasing. Real booking pages say "Book your table",
+# "Find me a table", "Reserve a spot" — an exact-phrase list misses them and reports
+# verified=false on a page that plainly books, which makes the field worthless.
+# Reservation widgets are the strongest tell, so party-size and date pickers count.
 _BOOKABLE_HINTS = re.compile(
-    r"\b("
-    r"book now|book a table|booking|reserve|reservation|make a reservation|"
-    r"buy tickets|get tickets|book tickets|check availability|"
-    r"select a date|party size|check.?in|check.?out|add to cart|"
-    r"reservar|réserver|prenota|buchen"
-    r")\b",
+    r"(?:"
+    r"book\s+(?:a|your|the|my)?\s*(?:table|room|ticket|seat|tour|stay|now)"
+    r"|\bbooking\b"
+    # reserve/reserved/reservation(s)/reservar - but not "reservoir"
+    r"|\breserv(?:e|ed|es|ing|ation|ations|ar)\b"
+    r"|\bréserv(?:er|ation|ations)\b"          # fr
+    r"|\bprenot(?:a|azione|azioni)\b"          # it
+    r"|\bbuchen\b|\breservieren\b"             # de
+    r"|\breservar\b|\breservas?\b"             # es/pt
+    r"|find\s+me\s+a\s+table"
+    r"|table\s+for\s+\d"
+    r"|check\s+availability"
+    r"|(?:buy|get|purchase)\s+tickets?"
+    r"|select\s+(?:a\s+)?date"
+    r"|party\s+size"
+    r"|check[\s-]?in\b"
+    r"|add\s+to\s+(?:cart|basket)"
+    r"|הזמ(?:ינו|נת|נה|ין)|מצאו\s+לי\s+שולחן"   # he: book / find me a table
+    r"|احجز|حجز"                                  # ar: book / reservation
+    r")",
     re.IGNORECASE,
 )
+
+# Language-independent signal. Keyword matching is inherently per-language and will
+# always miss something — the Hebrew Ontopo page reads "הזמינו שולחן" and scores zero on
+# an English word list. If the page lives on a dedicated reservation platform, it books,
+# whatever language it renders in.
+_BOOKING_PLATFORMS = frozenset(
+    {
+        "ontopo.com",
+        "opentable.com",
+        "resy.com",
+        "thefork.com",
+        "sevenrooms.com",
+        "tock.com",
+        "quandoo.com",
+        "booking.com",
+        "expedia.com",
+        "hotels.com",
+        "agoda.com",
+        "airbnb.com",
+        "getyourguide.com",
+        "viator.com",
+        "tiqets.com",
+        "klook.com",
+        "headout.com",
+        "eventbrite.com",
+    }
+)
+
+
+def _is_booking_platform(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    # Match the registrable domain and any regional variant (opentable.it, .co.uk...).
+    for domain in _BOOKING_PLATFORMS:
+        stem = domain.rsplit(".", 1)[0]
+        if host == domain or host.endswith("." + domain) or f".{stem}." in f".{host}.":
+            return True
+    return False
 
 
 @function_tool
@@ -124,5 +181,8 @@ async def fetch_page(ctx: RunContextWrapper[RunContext], url: str) -> PageSummar
         final_url=str(response.url),
         title=title.text().strip() if title else None,
         text_excerpt=text[:_EXCERPT_CHARS],
-        looks_bookable=bool(_BOOKABLE_HINTS.search(text[:20000])),
+        looks_bookable=(
+            _is_booking_platform(str(response.url))
+            or bool(_BOOKABLE_HINTS.search(text[:20000]))
+        ),
     )
