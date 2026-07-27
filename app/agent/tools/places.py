@@ -7,14 +7,16 @@ import logging
 from agents import RunContextWrapper, function_tool
 
 from app.agent.context import RunContext
-from app.errors import AnalyzerError
+from app.errors import AnalyzerError, ConfigurationError
 from app.models import ResolvedPlace
 from app.services import places
 
 logger = logging.getLogger(__name__)
 
 
-@function_tool
+# failure_error_function=None so ConfigurationError propagates out of the agent loop
+# instead of being formatted into a message the model then tries to work around.
+@function_tool(failure_error_function=None)
 async def resolve_place(
     ctx: RunContextWrapper[RunContext],
     name: str,
@@ -37,6 +39,10 @@ async def resolve_place(
 
     try:
         results = await places.search_text(name, location_bias=location_hint)
+    except ConfigurationError:
+        # Let this escape the agent loop. A missing key or disabled API is an operator
+        # problem, and burning turns while the model retries a broken tool just hides it.
+        raise
     except AnalyzerError as exc:
         return f"ERROR: {exc.message}"
 

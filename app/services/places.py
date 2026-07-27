@@ -101,6 +101,16 @@ async def search_text(
             },
         )
 
+    # A credentials/enablement problem must not look like "this place doesn't exist" —
+    # otherwise every request quietly degrades to not_identified and the real cause
+    # (a disabled API, a bad key) never surfaces.
+    if response.status_code in (401, 403):
+        raise ConfigurationError(
+            "Google Places rejected the request. Check GOOGLE_MAPS_API_KEY and that "
+            "'Places API (New)' is enabled for the project.",
+            detail=response.text[:400],
+        )
+
     if response.status_code != 200:
         logger.warning("Places search failed (%s): %s", response.status_code, response.text[:400])
         return []
